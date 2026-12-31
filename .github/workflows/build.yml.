@@ -1,0 +1,198 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Write app source
+        run: |
+          P=app/src/main
+          J=$P/java/com/buds/fx
+          mkdir -p $J $P/assets
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.buds.fx'
+            compileSdk 34
+            defaultConfig { applicationId 'com.buds.fx'; minSdk 28; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > $P/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE"/>
+            <application android:label="Buds 3D FX" android:icon="@android:drawable/ic_lock_silent_mode_off"
+                android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".Main" android:exported="true" android:configChanges="orientation|screenSize|uiMode">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+              </activity>
+              <service android:name=".Keep" android:foregroundServiceType="specialUse">
+                <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="audio effects"/>
+              </service>
+            </application>
+          </manifest>
+          EOF
+          cat > $J/Keep.java <<'EOF'
+          package com.buds.fx;
+          import android.app.*; import android.content.Intent; import android.os.IBinder;
+          public class Keep extends Service {
+            public IBinder onBind(Intent i) { return null; }
+            public int onStartCommand(Intent i, int f, int id) {
+              getSystemService(NotificationManager.class).createNotificationChannel(
+                new NotificationChannel("fx", "Effects", NotificationManager.IMPORTANCE_LOW));
+              startForeground(1, new Notification.Builder(this, "fx")
+                .setSmallIcon(android.R.drawable.ic_lock_silent_mode_off).setContentTitle("Buds 3D FX is running")
+                .setContentIntent(PendingIntent.getActivity(this, 0, new Intent(this, Main.class), PendingIntent.FLAG_IMMUTABLE)).build());
+              return START_STICKY;
+            }
+          }
+          EOF
+          cat > $J/Fx.java <<'EOF'
+          package com.buds.fx;
+          import android.media.MediaPlayer; import android.media.audiofx.*;
+          class Fx {
+            static DynamicsProcessing dp; static Virtualizer wide; static LoudnessEnhancer loud;
+            static PresetReverb hall; static MediaPlayer player; static float hallLevel;
+            static final float[] HZ = {60,120,250,500,1000,2000,3500,6000,10000,20000};
+            static String init() {
+              String bad = "";
+              if (dp == null) try {
+                dp = new DynamicsProcessing(0, 0, new DynamicsProcessing.Config.Builder(
+                  DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION, 2, true, 10, false, 0, false, 0, true).build());
+              } catch (Exception e) { bad += "Bass and clarity are blocked on this phone. "; }
+              if (wide == null) try { wide = new Virtualizer(0, 0); } catch (Exception e) { bad += "3D wide is not supported. "; }
+              if (loud == null) try { loud = new LoudnessEnhancer(0); } catch (Exception e) { bad += "Loudness is not supported. "; }
+              if (hall == null) try { hall = new PresetReverb(1, 0); hall.setPreset(PresetReverb.PRESET_LARGEHALL); hall.setEnabled(true); }
+              catch (Exception e) { bad += "Hall is not supported. "; }
+              return bad;
+            }
+            // bass, clear, wide, loud: 0..100
+            static void apply(boolean on, int bass, int clear, int w, int l) {
+              try {
+                float b = bass * .15f, c = clear * .08f;
+                float[] g = {b, b*.85f, b*.4f, -c*.5f, -c*.25f, c*.4f, c*.8f, c, c*.8f, c*.5f};
+                for (int i = 0; i < 10; i++) dp.setPreEqBandAllChannelsTo(i, new DynamicsProcessing.EqBand(true, HZ[i], g[i]));
+                dp.setInputGainAllChannelsTo(-Math.max(b, c) * .4f);
+                dp.setLimiterAllChannelsTo(new DynamicsProcessing.Limiter(true, true, 0, 1, 60, 10, -2, 0));
+                dp.setEnabled(on);
+              } catch (Exception e) {}
+              try { wide.setStrength((short)(w * 10)); wide.setEnabled(on && w > 0); } catch (Exception e) {}
+              try { loud.setTargetGain(l * 10); loud.setEnabled(on && l > 0); } catch (Exception e) {}
+            }
+            static void send() { try { player.setAuxEffectSendLevel(hallLevel); } catch (Exception e) {} }
+          }
+          EOF
+          cat > $J/Main.java <<'EOF'
+          package com.buds.fx;
+          import android.app.Activity; import android.content.*; import android.media.*;
+          import android.os.Bundle; import android.os.Handler; import android.webkit.*; import org.json.JSONObject;
+          public class Main extends Activity {
+            WebView web; AudioManager am;
+            public void onCreate(Bundle s) {
+              super.onCreate(s);
+              am = getSystemService(AudioManager.class);
+              startForegroundService(new Intent(this, Keep.class));
+              web = new WebView(this);
+              web.getSettings().setJavaScriptEnabled(true);
+              web.getSettings().setDomStorageEnabled(true);
+              web.addJavascriptInterface(this, "A");
+              web.setWebViewClient(new WebViewClient() {
+                public void onPageFinished(WebView v, String u) { js("ready", Fx.init()); detect(); }
+              });
+              web.loadUrl("file:///android_asset/ui.html");
+              setContentView(web);
+              am.registerAudioDeviceCallback(callback, new Handler(getMainLooper()));
+            }
+            final AudioDeviceCallback callback = new AudioDeviceCallback() {
+              public void onAudioDevicesAdded(AudioDeviceInfo[] d) { detect(); }
+              public void onAudioDevicesRemoved(AudioDeviceInfo[] d) { detect(); }
+            };
+            protected void onDestroy() { am.unregisterAudioDeviceCallback(callback); super.onDestroy(); }
+            void js(String fn, String arg) { web.evaluateJavascript(fn + "(" + JSONObject.quote(arg) + ")", null); }
+            void detect() {
+              String name = "";
+              for (AudioDeviceInfo d : am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+                int t = d.getType();
+                if (t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || t == 26 /* BLE headset */) name = d.getProductName().toString();
+              }
+              js("device", name);
+            }
+            @JavascriptInterface public void apply(boolean on, int b, int c, int w, int l, int h) {
+              Fx.apply(on, b, c, w, l); Fx.hallLevel = on ? h / 100f : 0; Fx.send();
+            }
+            @JavascriptInterface public void pick() {
+              startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("audio/*"), 1);
+            }
+            @JavascriptInterface public void toggle() {
+              if (Fx.player == null) return;
+              if (Fx.player.isPlaying()) Fx.player.pause(); else Fx.player.start();
+            }
+            protected void onActivityResult(int req, int res, Intent data) {
+              if (res != RESULT_OK || data == null) return;
+              try {
+                if (Fx.player != null) Fx.player.release();
+                Fx.player = MediaPlayer.create(this, data.getData());
+                if (Fx.hall != null) { Fx.player.attachAuxEffect(Fx.hall.getId()); Fx.send(); }
+                Fx.player.setLooping(true); Fx.player.start();
+                js("song", "Playing your song");
+              } catch (Exception e) { Fx.player = null; js("song", "That file would not play"); }
+            }
+          }
+          EOF
+          cat > $P/assets/ui.html <<'EOF'
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <style>
+          body{margin:0;padding:18px;background:linear-gradient(#2a1d5c,#0d0a24) fixed;color:#f1edff;font:16px sans-serif;text-align:center}
+          .stage{perspective:600px;height:170px;display:flex;justify-content:center;align-items:center}
+          .pair{display:flex;gap:40px;transform-style:preserve-3d;animation:spin 7s ease-in-out infinite alternate}
+          .bud{width:80px;height:80px;border-radius:50% 50% 45% 55%;background:radial-gradient(circle at 30% 25%,#fff,#b9a7ff 35%,#3b2a85);box-shadow:0 30px 30px #0009;transform:translateZ(40px)}
+          .bud+.bud{transform:translateZ(-40px) scaleX(-1)}
+          @keyframes spin{from{transform:rotateY(-45deg) rotateX(10deg)}to{transform:rotateY(45deg) rotateX(-10deg)}}
+          .card{background:#3a2b75;border-radius:18px;padding:14px;margin:16px 0;box-shadow:0 8px 0 #1c1345,0 16px 24px #0008;transform:perspective(700px) rotateX(7deg);text-align:left}
+          input{width:100%;accent-color:#7ef0d4;height:32px}
+          button{border:0;border-radius:14px;padding:13px 16px;margin:5px;background:#7ef0d4;color:#10201c;font-weight:bold;box-shadow:0 6px 0 #2f8f7a}
+          button:active{transform:translateY(5px);box-shadow:0 1px 0 #2f8f7a}
+          </style>
+          <div class="stage"><div class="pair"><div class="bud"></div><div class="bud"></div></div></div>
+          <h2 id="dev">Looking for your buds</h2><p id="msg"></p>
+          <button id="power" onclick="on=!on;push()"></button>
+          <div>
+          <button onclick="preset(100,30,40,20,0)">Mega bass</button><button onclick="preset(20,80,20,10,0)">Clear voice</button>
+          <button onclick="preset(60,40,80,20,70)">Big hall</button><button onclick="preset(0,0,0,0,0)">Flat</button>
+          </div>
+          <div id="sliders"></div>
+          <div class="card">Big hall works on songs played here.<br>
+          <button onclick="A.pick()">Choose song</button><button onclick="A.toggle()">Play or pause</button><div id="st"></div></div>
+          <script>
+          var names=["Bass boost","Clarity","3D wide","Extra loud","Big hall"];
+          var v=JSON.parse(localStorage.getItem("v")||"[50,30,30,0,40]"),on=true;
+          var $=function(i){return document.getElementById(i)};
+          names.forEach(function(n,i){$("sliders").innerHTML+='<div class="card">'+n+'<input type="range" id="s'+i+'" oninput="v['+i+']=+this.value;push()"></div>'});
+          function push(){v.forEach(function(x,i){$("s"+i).value=x});localStorage.setItem("v",JSON.stringify(v));
+            $("power").textContent=on?"Effects are on":"Effects are off";A.apply(on,v[0],v[1],v[2],v[3],v[4])}
+          function preset(){v=[].slice.call(arguments);push()}
+          function ready(m){$("msg").textContent=m;push()}
+          function device(n){$("dev").textContent=!n?"No Bluetooth buds connected":/buds/i.test(n)?n+" detected":"Connected to "+n}
+          function song(t){$("st").textContent=t}
+          </script>
+          EOF
+      - name: Build
+        run: gradle :app:assembleDebug
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Buds3DFX.apk
+          gh release create "v$GITHUB_RUN_NUMBER" Buds3DFX.apk --repo "$GITHUB_REPOSITORY" --title "Buds 3D FX"
