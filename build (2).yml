@@ -1,0 +1,133 @@
+name: Build APK
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v5
+        with: {distribution: temurin, java-version: '17'}
+      - uses: gradle/actions/setup-gradle@v4
+        with: {gradle-version: '8.7'}
+      - name: Write app source
+        run: |
+          P=app/src/main
+          J=$P/java/com/my/health
+          mkdir -p $J
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.my.health'
+            compileSdk 34
+            defaultConfig { applicationId 'com.my.health'; minSdk 34; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > $P/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.health.READ_BLOOD_PRESSURE"/>
+            <uses-permission android:name="android.permission.health.READ_HEART_RATE"/>
+            <uses-permission android:name="android.permission.health.READ_OXYGEN_SATURATION"/>
+            <uses-permission android:name="android.permission.health.READ_STEPS"/>
+            <uses-permission android:name="android.permission.health.READ_SLEEP"/>
+            <application android:label="My Health" android:icon="@android:drawable/ic_menu_today"
+                android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".Main" android:exported="true">
+                <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+                <intent-filter><action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE"/></intent-filter>
+              </activity>
+              <activity-alias android:name=".Why" android:targetActivity=".Main" android:exported="true"
+                  android:permission="android.permission.START_VIEW_PERMISSION_USAGE">
+                <intent-filter><action android:name="android.intent.action.VIEW_PERMISSION_USAGE"/><category android:name="android.intent.category.HEALTH_PERMISSIONS"/></intent-filter>
+              </activity-alias>
+            </application>
+          </manifest>
+          EOF
+          cat > $J/Main.java <<'EOF'
+          package com.my.health;
+          import android.app.Activity; import android.os.*; import android.view.*; import android.widget.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.health.connect.*; import android.health.connect.datatypes.*;
+          import java.time.*; import java.time.format.DateTimeFormatter; import java.util.function.Consumer;
+          public class Main extends Activity {
+            HealthConnectManager hm; LinearLayout page; TextView bp, hr, o2, steps, sleep;
+            final DateTimeFormatter when = DateTimeFormatter.ofPattern("MMM d, h:mm a").withZone(ZoneId.systemDefault());
+            public void onCreate(Bundle s) {
+              super.onCreate(s);
+              hm = getSystemService(HealthConnectManager.class);
+              page = new LinearLayout(this); page.setOrientation(LinearLayout.VERTICAL); page.setPadding(40, 100, 40, 100);
+              bp = card(); hr = card(); o2 = card(); steps = card(); sleep = card();
+              button("Allow access", v -> requestPermissions(new String[]{
+                "android.permission.health.READ_BLOOD_PRESSURE", "android.permission.health.READ_HEART_RATE",
+                "android.permission.health.READ_OXYGEN_SATURATION", "android.permission.health.READ_STEPS",
+                "android.permission.health.READ_SLEEP"}, 1));
+              button("Refresh", v -> load());
+              ScrollView sc = new ScrollView(this); sc.setBackgroundColor(0xff0f1b24); sc.addView(page); setContentView(sc);
+            }
+            protected void onResume() { super.onResume(); load(); }
+            public void onRequestPermissionsResult(int a, String[] b, int[] c) { load(); }
+            TextView card() {
+              TextView t = new TextView(this); t.setTextSize(20); t.setTextColor(0xffffffff); t.setPadding(40, 40, 40, 40);
+              GradientDrawable g = new GradientDrawable(); g.setColor(0xff1d3445); g.setCornerRadius(40); t.setBackground(g);
+              LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-1, -2); p.bottomMargin = 30; page.addView(t, p);
+              return t;
+            }
+            void button(String label, View.OnClickListener l) {
+              Button b = new Button(this); b.setText(label); b.setOnClickListener(l); page.addView(b);
+            }
+            <T> OutcomeReceiver<T, HealthConnectException> got(TextView t, Consumer<T> ok) {
+              return new OutcomeReceiver<T, HealthConnectException>() {
+                public void onResult(T r) { ok.accept(r); }
+                public void onError(HealthConnectException e) { t.setText(t.getTag() + "\nNo access yet. Tap Allow access."); }
+              };
+            }
+            <T extends Record> void latest(Class<T> type, TextView t, String title, java.util.function.Function<T, String> show) {
+              t.setTag(title);
+              Instant now = Instant.now();
+              ReadRecordsRequestUsingFilters<T> q = new ReadRecordsRequestUsingFilters.Builder<>(type)
+                .setTimeRangeFilter(new TimeInstantRangeFilter.Builder().setStartTime(now.minus(Duration.ofDays(30))).setEndTime(now).build())
+                .setAscending(false).setPageSize(type == BloodPressureRecord.class ? 10 : 1).build();
+              hm.readRecords(q, getMainExecutor(), this.<ReadRecordsResponse<T>>got(t, r -> {
+                StringBuilder out = new StringBuilder(title);
+                for (T x : r.getRecords()) out.append('\n').append(show.apply(x));
+                if (r.getRecords().isEmpty()) out.append("\nNo readings found");
+                t.setText(out);
+              }));
+            }
+            void load() {
+              latest(BloodPressureRecord.class, bp, "Blood pressure (mmHg)", x ->
+                Math.round(x.getSystolic().getInMillimetersOfMercury()) + "/" + Math.round(x.getDiastolic().getInMillimetersOfMercury())
+                + "   " + when.format(x.getTime()));
+              latest(HeartRateRecord.class, hr, "Heart rate", x -> {
+                HeartRateRecord.HeartRateSample last = x.getSamples().get(x.getSamples().size() - 1);
+                return last.getBeatsPerMinute() + " bpm   " + when.format(last.getTime());
+              });
+              latest(OxygenSaturationRecord.class, o2, "Blood oxygen", x -> Math.round(x.getPercentage().getValue()) + "%   " + when.format(x.getTime()));
+              latest(SleepSessionRecord.class, sleep, "Last sleep", x -> {
+                long m = Duration.between(x.getStartTime(), x.getEndTime()).toMinutes();
+                return (m / 60) + " h " + (m % 60) + " min, ended " + when.format(x.getEndTime());
+              });
+              steps.setTag("Steps today");
+              TimeInstantRangeFilter today = new TimeInstantRangeFilter.Builder()
+                .setStartTime(LocalDate.now().atStartOfDay(ZoneId.systemDefault()).toInstant()).setEndTime(Instant.now()).build();
+              hm.aggregate(new AggregateRecordsRequest.Builder<Long>(today).addAggregationType(StepsRecord.STEPS_COUNT_TOTAL).build(),
+                getMainExecutor(), this.<AggregateRecordsResponse<Long>>got(steps, r -> {
+                  Long n = r.get(StepsRecord.STEPS_COUNT_TOTAL);
+                  steps.setText("Steps today\n" + (n == null ? 0 : n));
+                }));
+            }
+          }
+          EOF
+      - name: Build
+        run: gradle :app:assembleDebug
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk MyHealth.apk
+          gh release create "v$GITHUB_RUN_NUMBER" MyHealth.apk --repo "$GITHUB_REPOSITORY" --title "My Health"
